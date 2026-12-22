@@ -14,10 +14,10 @@
 Запуск:
     python anonymize.py input.xml output.xml mapping.json
 
-Требуется только Python 3.8+, сторонние библиотеки не нужны.
 """
 
 import base64
+import collections
 import hashlib
 import io
 import json
@@ -81,7 +81,7 @@ ADDRESS_WORDS = {"street", "str", "avenue", "ave", "rue", "road", "lane",
 
 
 def street_core(text):
-    """«Djikoroni Street», «ул Djikoroni» -> «Djikoroni» (без служебных слов)."""
+    """«Yablochnaya Street», «ул Yablochnaya» -> «Yablochnaya» (без служебных слов)."""
     words = [w for w in re.findall(r"[^\W\d_]+", text, re.UNICODE)
              if w.lower() not in ADDRESS_WORDS]
     return " ".join(words)
@@ -182,6 +182,11 @@ senior chief head deputy director engineer administration grid scheme
 """.split())
 
 # Слова, которые нельзя путать с именами собственными (совпадают с обычными)
+# Названия предприятий (factory, dairy, combine, ...) не являются техническими
+# терминами и должны заменяться в составе наименований объектов и организаций.
+TECH_WORDS -= {"factory", "dairy", "combine", "elevator", "mill", "works"}
+FORCE_NAME_WORDS = {"factory", "elevator", "works"}
+
 NOT_NAMES = {"tonga", "baba", "grant", "logan", "ice", "fall", "winter",
              "summer", "board", "mali", "урала", "волги", "сибири", "коми"}
 
@@ -251,7 +256,7 @@ def patronymic_of(name, female):
 
 
 def gender_of(text):
-    """Определяем пол по окончанию фамилии: ...ова/...ина/...ская — женский."""
+    """Определяем пол по окончанию фамилии: ...ова/...ина/...ская - женский."""
     low = text.lower().strip()
     for end in ("ова", "ева", "ёва", "ина", "ская", "цкая", "ovа", "ova", "eva", "ina"):
         if low.endswith(end):
@@ -266,9 +271,9 @@ def gender_of(text):
 class Generator:
     """Выдаёт синтетические значения и запоминает их в словарях замен.
 
-    vocab — словарь имён собственных, собранный на первом проходе:
-    слова, которые в модели всегда пишутся с большой буквы и не встречаются
-    с маленькой (то есть не обычные слова языка, а названия).
+    vocab - словарь имён собственных, собранный на первом проходе:
+    слова, которые в модели пишутся с большой буквы чаще, чем с маленькой,
+    и не являются техническими обозначениями.
     """
 
     def __init__(self, vocab):
@@ -279,13 +284,14 @@ class Generator:
         self.streets = {}      # исходная улица -> синтетическая улица
         self.countries = {}    # исходная страна -> синтетическая страна
         self.used_names = set()
+        self.used_streets = set()
         self.used_numbers = {}
         self.used_fio = set()    # уже выданные ФИО (чтобы не было повторов)
         self.places = {}         # страны и улицы (поиск без учёта регистра)
 
     # --- люди -----------------------------------------------------------
     def person(self, original):
-        """'Nikitin Vitaliy Artemov' -> 'Nikolaev Nikolay Nikolaevich'.
+        """'Ivanov Ivan Ivanovich' -> 'Petrov Petr Petrovich'.
 
         Пол сохраняется (по окончанию исходной фамилии), само ФИО берётся из
         справочника имён; повторов среди разных людей не допускаем.
@@ -316,13 +322,13 @@ class Generator:
 
     # --- названия объектов / организаций --------------------------------
     def adjective(self, word, cyrillic=False):
-        """Слово -> прилагательное от овоща/фрукта: Ngolona -> Yablochnaya."""
+        """Слово -> прилагательное от овоща/фрукта: Kokosovaya -> Yablochnaya."""
         if word in self.tokens:
             return self.tokens[word]
         _, adj = choose(FRUITS, word)
         base = adj if (cyrillic or is_cyrillic(word)) else translit(adj)
         cyr = cyrillic or is_cyrillic(word)
-        # если такое название уже занято — добавляем уточняющее слово,
+        # если такое название уже занято - добавляем уточняющее слово,
         # а если и оно занято, то номер: Морковная -> Новая Морковная -> Морковная-2
         name = base
         if name in self.used_names:
@@ -343,7 +349,7 @@ class Generator:
         return self.tokens.get(word)
 
     def known_place(self, word):
-        """Замена для стран и улиц — без учёта регистра."""
+        """Замена для стран и улиц - без учёта регистра."""
         return self.places.get(word.lower())
 
     def country(self, original):
@@ -355,27 +361,46 @@ class Generator:
         return self.countries[original]
 
     def street(self, original):
-        """'Sogoniko Street' -> 'Ivanovskaya Street' (улица от имени).
+        """'Yablochnaya Street' -> 'Ivanovskaya Street' (улица от имени).
 
         Название улицы определяется по её «ядру» (без слов Street/улица),
-        поэтому «Djikoroni Street» и «ул Djikoroni» дают одну и ту же замену.
+        поэтому «Yablochnaya Street» и «ул Yablochnaya» дают одну и ту же замену.
         """
         core = street_core(original)
         letters = re.sub(r"[^A-Za-zА-Яа-яЁё]", "", core)
-        if len(letters) < 3:            # «h», «h.№ 61» — это не улица
+        if len(letters) < 3:            # «h», «h.№ 61» - это не улица
             return original
         key = core.lower()
         if key not in self.streets:
-            name = choose(MALE_NAMES, key)
-            ru = surname_of(name, False) + "ская"
-            latin = translit(ru)
             cyr = is_cyrillic(original)
-            value = (ru + " улица") if cyr else (latin + " Street")
+            # подбираем свободное название улицы, чтобы не было коллизий
+            for attempt in range(300):
+                name = choose(MALE_NAMES, "street|%s|%d" % (key, attempt))
+                core_new = surname_of(name, False) + "ская"
+                value = (core_new + " улица") if cyr else (translit(core_new) + " Street")
+                if value not in self.used_streets:
+                    break
+            self.used_streets.add(value)
             self.streets[key] = value
             # в названиях объектов слово Street уже стоит отдельно,
             # поэтому там подставляем только само название улицы
-            self.places[key] = ru if cyr else latin
+            self.places[key] = core_new if cyr else translit(core_new)
         return self.streets[key]
+
+    def uuid(self, original):
+        """UUID -> детерминированный UUID версии 4 с тем же форматом."""
+        if original in self.numbers:
+            return self.numbers[original]
+        salt = 0
+        while True:
+            h = hashlib.md5((SEED + "|uuid|" + original + "|%d" % salt).encode("utf-8")).hexdigest()
+            variant = "89ab"[int(h[16], 16) % 4]
+            new = "%s-%s-4%s-%s%s-%s" % (h[:8], h[8:12], h[13:16], variant, h[17:20], h[20:32])
+            if new.lower() != original.lower():
+                break
+            salt += 1
+        self.numbers[original] = new
+        return new
 
     def number(self, original):
         """Число-идентификатор -> другое число такой же длины (без повторов)."""
@@ -390,7 +415,7 @@ class Generator:
                 new = cand
                 break
         if new is None:
-            # свободных номеров такой длины не осталось — берём на одну цифру больше
+            # свободных номеров такой длины не осталось - берём на одну цифру больше
             used = self.used_numbers.setdefault(len(original) + 1, set())
             while True:
                 cand = "".join(str(rnd.randint(0, 9)) for _ in range(len(original) + 1))
@@ -406,20 +431,26 @@ class Generator:
 # 4. ПРАВИЛА ОБРАБОТКИ ТЕКСТА
 # ---------------------------------------------------------------------------
 
-# Числа, которые НЕЛЬЗЯ менять: они часть технического смысла
+# Числа, которые НЕЛЬЗЯ менять: они часть технического смысла.
+# Номера ЛЭП, ТП, ПС, опор, фидеров и дроби (3/105) сюда не входят:
+# по требованиям ТЗ они подлежат замене. Сохраняются напряжения (включая
+# соотношения 35/10 кВ), единицы измерения, сечения кабелей, даты и время.
 PROTECT = [
-    re.compile(r"\d+(?:[.,]\d+)?\s*(?:kV|V|В|kW|MW|MVA|МВА|МВт|кВт|Hz|Гц|A|А|%|мм|mm|км|км|шт)\b"),
+    re.compile(r"\d+(?:[.,]\d+)?(?:\s*/\s*\d+(?:[.,]\d+)?)+\s*"
+               r"(?:kV|кВ|kW|кВт|MW|МВт|MVA|МВА|V|В|A|А)\b", re.I),
+    re.compile(r"\d+(?:[.,]\d+)?\s*(?:kV|кВ|kW|кВт|MW|МВт|MVA|МВА|"
+               r"Hz|Гц|V|В|A|А|%|мм|mm|км|шт)\b", re.I),
     re.compile(r"\b\d+[хxX*]\d+\b"),                      # кабель 3х185
     re.compile(r"\b\d+[.,]\d+\b"),                       # 10.00, 0,4
-    re.compile(r"\b(?:f|feeder|фидер|ф)\.?\s*-?\s*\d+", re.I),  # f.05, Ф-02, фидер 11
-    re.compile(r"\b(?:VL|ВЛ|КТП|ТП|РП|QF|DS|MR|AT|op|оп|pol|п|L|Т|T|S|С|P|Р)\.?\s*-?\s*\d+", re.I),
-    re.compile(r"\d+\s*[-–—/]\s*\d*"),                   # 189-200
     re.compile(r"\b\d{4}-\d{2}-\d{2}\b"),                # даты
     re.compile(r"\b\d{1,2}:\d{2}\b"),                    # время
-    re.compile(r"\d+[а-яё]\b"),                          # 1а
+    re.compile(r"&#(?:x[0-9a-fA-F]+|\d+);"),             # XML-сущности &#13;
 ]
 
 WORD_RE = re.compile(r"[^\W\d_][\w'’\-]*", re.UNICODE)
+UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+ENTITY_RE = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]+|#\d+|#x[0-9a-fA-F]+);")
 
 LEGAL_RE = re.compile(
     r"^\s*(ООО|ОАО|ЗАО|ПАО|АО|ИП|МУП|ГУП|ФГУП|МП|LLC|Ltd\.?|Inc\.?|JSC|OJSC|"
@@ -427,11 +458,18 @@ LEGAL_RE = re.compile(
 
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 PHONE_RE = re.compile(r"(?:\+7|\b8)[\s\-()]*\d{3}[\s\-()]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}\b")
+INITIALS_RE = re.compile(r"\b[А-ЯЁA-Z]\.\s*[А-ЯЁA-Z]\.")
 
 
 # Технические слова в русском языке стоят в тексте в разных падежах
 # («защита», «защиты», «защиту»), поэтому сравниваем по началу слова.
-TECH_STEMS = {w[:6] for w in TECH_WORDS if len(w) >= 6}
+# Ограничиваем длину, чтобы основа не укрывала длинные названия.
+TECH_STEMS = {}
+for _w in TECH_WORDS:
+    if len(_w) >= 6:
+        _stem = _w[:6]
+        if len(_w) > TECH_STEMS.get(_stem, 0):
+            TECH_STEMS[_stem] = len(_w)
 
 # Организации, которые обязаны быть заменены (иначе это утечка)
 FORCE_REPLACE = {"ЕЭСК", "МРСК", "ФСК", "СОЕЭС", "ХЭС", "МОЭСК", "ЛОЭСК",
@@ -443,11 +481,11 @@ def is_keep(word):
     w = word.strip(".,;:()[]«»\"'")
     if not w:
         return True
-    if w.upper() in FORCE_REPLACE:              # «ЕЭСК», «МРСК» — это названия
+    if w.upper() in FORCE_REPLACE:              # организации из FORCE_REPLACE - это названия
         return False
     if any(ch.isdigit() for ch in w):           # T-1, VL-10, f.05
         return True
-    if re.match(r"^[A-ZА-ЯЁ]{3,}[a-zа-яё]", w):  # ААБлГ, AASHpsU — марки кабеля
+    if re.match(r"^[A-ZА-ЯЁ]{3,}[a-zа-яё]", w):  # марки кабеля
         return True
     if w.isupper() and len(w) <= 6:             # OHL, ОЗЗ, РВА
         return True
@@ -455,27 +493,40 @@ def is_keep(word):
         return True
     if w.lower() in TECH_WORDS:                 # Sub, Voltage, защита, линия
         return True
-    if len(w) >= 6 and w.lower()[:6] in TECH_STEMS:   # защита/защиты/защиту
+    _max = TECH_STEMS.get(w.lower()[:6])
+    if _max and len(w) <= _max + 3:             # защита/защиты/защиту
         return True
     return False
 
 
 def split_glued(piece, vocab):
-    """«kVKoulikoro» или «KoulikoroTop»: отделяем приклеенное техническое слово
+    """«kVYablochnaya» или «YablochnayaTop»: отделяем приклеенное техническое слово
     от названия. Возвращает (до, название, после) или None."""
     low = piece.lower()
+    cyr = is_cyrillic(piece)
+
+    def tech_edge(part):
+        # «кВ» в «кВЯблочная», «ПС» в «ПСЯблочная» - технический префикс;
+        # длинное окончание прилагательного техническим не является.
+        return (len(part) <= 3 or any(ch.isupper() for ch in part)
+                or part.lower() in TECH_WORDS)
+
     for i in range(1, len(piece) - 4):          # название в конце слова
         if low[i:] in vocab:
+            if cyr and not tech_edge(piece[:i]):
+                continue
             return piece[:i], piece[i:], ""
     for i in range(len(piece) - 4, 0, -1):      # название в начале слова
         if low[:i] in vocab:
+            if cyr and not tech_edge(piece[i:]):
+                continue
             return "", piece[:i], piece[i:]
     return None
 
 
 def replace_word(word, gen):
     """Одно слово. Внутри слова отдельно обрабатываются части через дефис и
-    «приклеенные» цифры: «Koulikoro-220» и «Koulikoro230» -> «Granatovaya-220».
+    «приклеенные» цифры: «Yablochnaya-220» и «Yablochnaya230» -> «Granatovaya-220».
 
     Заменяем только слова из словаря имён собственных (gen.vocab); обычные
     слова языка, цифры и технические обозначения остаются как были.
@@ -495,53 +546,93 @@ def replace_word(word, gen):
             else:
                 parts = split_glued(piece, gen.vocab)
                 if parts is None:
-                    result.append(piece)            # обычное слово — не трогаем
-                else:                               # kV + Koulikoro
+                    result.append(piece)            # обычное слово - не трогаем
+                else:                               # kV + Yablochnaya
                     before, name, after = parts
                     result.append(before + gen.adjective(name, is_cyrillic(name)) + after)
     return "".join(result)
 
 
 def replace_tokens(value, gen):
-    """Проходим по словам и заменяем собственные имена на прилагательные."""
+    """Проходим по словам и заменяем собственные имена на прилагательные.
+
+    UUID не трогаем: иначе случайный набор hex-букв внутри идентификатора
+    может совпасть со словом из словаря и сломать формат. XML-сущности
+    (&apos;, &quot;, &lt; и т.п.) тоже сохраняем целиком.
+    """
+    protected = {}
+
+    def stash(m):
+        key = chr(0xE000 + len(protected))
+        protected[key] = m.group(0)
+        return key
+
+    text = UUID_RE.sub(stash, value)
+    text = ENTITY_RE.sub(stash, text)
     result = []
     last = 0
-    for m in WORD_RE.finditer(value):
-        result.append(value[last:m.start()])
+    for m in WORD_RE.finditer(text):
+        result.append(text[last:m.start()])
         result.append(replace_word(m.group(0), gen))
         last = m.end()
-    result.append(value[last:])
-    return "".join(result)
+    result.append(text[last:])
+    result = "".join(result)
+    for key, original in protected.items():
+        result = result.replace(key, original)
+    return result
+
+
+def anonymize_text(value, gen):
+    """Свободный текст: маскируем e-mail, телефон, инициалы, числа и имена."""
+    text = EMAIL_RE.sub("&lt;email&gt;", value)
+    text = PHONE_RE.sub("&lt;phone&gt;", text)
+    text = INITIALS_RE.sub("&lt;initials&gt;", text)
+    return replace_tokens(replace_numbers(text, gen), gen)
 
 
 def replace_numbers(text, gen, protect=True):
-    """Меняем числа-идентификаторы, не задевая напряжения, режимы и т.п."""
+    """Меняем числа-идентификаторы, не задевая напряжения, режимы и т.п.
+
+    UUID заменяются целиком на детерминированные UUID версии 4: замена
+    отдельных цифр нарушала бы длину и формат идентификатора.
+    """
+    uuids = {}
+
+    def stash(m):
+        key = chr(0xE000 + len(uuids))
+        uuids[key] = gen.uuid(m.group(0))
+        return key
+
+    text = UUID_RE.sub(stash, text)
     spans = []
     if protect:
         for rx in PROTECT:
             for m in rx.finditer(text):
                 spans.append([m.start(), m.end()])
     if not spans:
-        return re.sub(r"\d+", lambda m: gen.number(m.group(0)), text)
+        result = re.sub(r"\d+", lambda m: gen.number(m.group(0)), text)
+    else:
+        # найденные «защищённые» куски могут пересекаться - склеиваем их
+        spans.sort()
+        merged = [spans[0]]
+        for a, b in spans[1:]:
+            if a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
 
-    # найденные «защищённые» куски могут пересекаться — склеиваем их
-    spans.sort()
-    merged = [spans[0]]
-    for a, b in spans[1:]:
-        if a <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], b)
-        else:
-            merged.append([a, b])
-
-    result, last = [], 0
-    for a, b in merged:
-        piece = text[last:a]
-        result.append(re.sub(r"\d+", lambda m: gen.number(m.group(0)), piece))
-        result.append(text[a:b])
-        last = b
-    tail = text[last:]
-    result.append(re.sub(r"\d+", lambda m: gen.number(m.group(0)), tail))
-    return "".join(result)
+        result, last = [], 0
+        for a, b in merged:
+            piece = text[last:a]
+            result.append(re.sub(r"\d+", lambda m: gen.number(m.group(0)), piece))
+            result.append(text[a:b])
+            last = b
+        tail = text[last:]
+        result.append(re.sub(r"\d+", lambda m: gen.number(m.group(0)), tail))
+        result = "".join(result)
+    for key, value in uuids.items():
+        result = result.replace(key, value)
+    return result
 
 
 def anonymize_fio(value, gen):
@@ -558,20 +649,46 @@ def anonymize_fio(value, gen):
 
 
 def anonymize_legal(value, gen):
-    """'LLC UK DOM KOLRABIEVY' -> 'LLC Yablochnaya UK DOM' (форма сохраняется)."""
+    """'LLC ROMASHKA' -> 'LLC <прилагательное> <прилагательное> ...'.
+
+    Организационно-правовая форма сохраняется, остальные слова названия
+    заменяются, включая аббревиатуры и слова с цифрами (цифры заменяются
+    отдельно с сохранением длины).
+    """
     m = LEGAL_RE.match(value)
     form = value[:m.end()].strip() if m else ""
     rest = value[m.end():].strip() if m else value
     if not rest:
         return value
+    entities = {}
+
+    def stash(m):
+        key = chr(0xE000 + len(entities))
+        entities[key] = m.group(0)
+        return key
+
+    rest = ENTITY_RE.sub(stash, rest)
+    rest = replace_numbers(rest, gen)
     out = []
-    for word in rest.split():
-        if word.upper().strip(".") in LEGAL_FORMS or is_keep(word):
-            out.append(word)
-        else:
-            new = gen.adjective(word, is_cyrillic(word))
-            out.append(new.upper() if word.isupper() else new)
-    return (form + " " + " ".join(out)).strip()
+    for piece in re.split(r"(\s+)", rest):
+        if not piece:
+            continue
+        if not piece.strip():
+            out.append(piece)
+            continue
+        if piece.strip(".").upper() in LEGAL_FORMS:
+            out.append(piece)
+            continue
+        new = re.sub(
+            r"[^\W\d_]+",
+            lambda mm: gen.adjective(mm.group(0), is_cyrillic(mm.group(0))),
+            piece,
+        )
+        out.append(new.upper() if piece.isupper() else new)
+    result = (form + " " + "".join(out)).strip()
+    for key, original in entities.items():
+        result = result.replace(key, original)
+    return result
 
 
 def anonymize_address(tag, value, gen):
@@ -589,6 +706,8 @@ def anonymize_address(tag, value, gen):
     if tag in ("cim:StreetDetail.buildingName", "cim:StreetDetail.number",
                "cim:StreetDetail.suiteNumber"):
         return re.sub(r"\d+", lambda m: gen.number(m.group(0)), value)
+    if tag == "cim:StreetDetail.addressGeneral":
+        return anonymize_text(value, gen)
     return replace_tokens(value, gen)
 
 
@@ -602,8 +721,20 @@ TEXT_TAGS = {
     "me:Location.fiasId", "me:Location.fiasStreetId",
     "cim:Person.lastName", "cim:Person.firstName", "cim:Person.middleName",
     "cim:StreetDetail.name", "cim:StreetDetail.number",
-    "cim:StreetDetail.buildingName", "cim:StreetDetail.suiteNumber",
+    "cim:StreetDetail.addressGeneral", "cim:StreetDetail.buildingName",
+    "cim:StreetDetail.suiteNumber",
     "cim:TownDetail.name", "cim:TownDetail.country", "cim:TownDetail.stateOrProvince",
+    "me:Expression.formula", "me:Equipment.nameplate",
+    "rf:SensorWinding.accuracyClass", "cim:CurrentTransformer.accuracyClass",
+    "cim:CurrentTransformer.ctClass", "me:PSRType.prefix",
+    "cim:NameType.description", "me:NameType.aliasName",
+}
+# Теги, где заменяются только имена (числа и формулы сохраняются)
+TOKEN_TAGS = {
+    "me:Expression.formula", "me:Equipment.nameplate",
+    "rf:SensorWinding.accuracyClass", "cim:CurrentTransformer.accuracyClass",
+    "cim:CurrentTransformer.ctClass", "me:PSRType.prefix",
+    "cim:NameType.description", "me:NameType.aliasName",
 }
 ATTACH_TAGS = {"me:MonitelDiagram.image", "me:ACLineSegment.sections",
                "me:BlobStorage.image", "me:MarkerType.diagramView"}
@@ -634,7 +765,7 @@ def anonymize_core(tag, v, cls, gen):
             return anonymize_fio(v, gen)
         # сначала числа, потом слова: чтобы не переименовывать цифры
         # в уже сгенерированных названиях (Морковная-2)
-        return replace_tokens(replace_numbers(v, gen), gen)
+        return anonymize_text(v, gen)
 
     if tag in ("cim:Person.lastName", "cim:Person.firstName", "cim:Person.middleName"):
         fio = gen.person(v).split()
@@ -644,8 +775,8 @@ def anonymize_core(tag, v, cls, gen):
 
     if tag in ("cim:StreetDetail.name", "cim:TownDetail.name",
                "cim:TownDetail.country", "cim:TownDetail.stateOrProvince",
-               "cim:StreetDetail.buildingName", "cim:StreetDetail.number",
-               "cim:StreetDetail.suiteNumber"):
+               "cim:StreetDetail.addressGeneral", "cim:StreetDetail.buildingName",
+               "cim:StreetDetail.number", "cim:StreetDetail.suiteNumber"):
         return anonymize_address(tag, v, gen)
 
     if tag == "rh:PowerSystemResource.ccsCode":
@@ -655,36 +786,87 @@ def anonymize_core(tag, v, cls, gen):
 
     if tag in ("cim:Asset.serialNumber", "me:Location.fiasId", "me:Location.fiasStreetId",
                "me:IdentifiedObject.mRIDStr", "cim:IdentifiedObject.mRID"):
-        return replace_numbers(v, gen, protect=False)
+        return replace_tokens(replace_numbers(v, gen), gen)
+
+    if tag in TOKEN_TAGS:
+        return replace_tokens(v, gen)
 
     if tag in ("cim:IdentifiedObject.description", "me:DjRecordTemplate.text",
                "me:DocumentType.aliasName"):
-        text = EMAIL_RE.sub("<email>", v)
-        text = PHONE_RE.sub("<phone>", text)
-        return replace_tokens(replace_numbers(text, gen), gen)
+        return anonymize_text(v, gen)
 
-    # остальные текстовые элементы (имена, папки, файлы) — обычная замена слов
-    return replace_tokens(replace_numbers(v, gen), gen)
+    # остальные текстовые элементы (имена, папки, файлы) - обычная замена слов
+    return anonymize_text(v, gen)
 
 
 # ---------------------------------------------------------------------------
 # 5. ОБРАБОТКА ВЛОЖЕНИЙ (base64 zip / xml)
 # ---------------------------------------------------------------------------
 
+# В диаграммах заменяем только подписи объектов, а не служебные поля
+# (имена терминалов, ссылки, переменные выражений, стили и т.п.).
+DIAGRAM_TEXT_ATTRS = {
+    ("Node", "ElementName"), ("Node", "Text"), ("Node", "text"), ("Node", "Value"),
+    ("NavigationLink", "name"), ("Diagram", "Description"),
+    ("Parameter1", "ElementName"),
+}
+ATTACH_TAG_RE = re.compile(r'<([A-Za-z_][\w:.-]*)(\s[^<>]*?)?(/?)>', re.S)
+ATTACH_ATTR_RE = re.compile(r'([A-Za-z_][\w:.-]*)="([^"]*)"')
+
+
 def clean_text_inside(text, gen):
-    """Заменяем слова и числа внутри XML, лежащего в base64-вложении."""
-    def sub_attr(m):
-        return '="%s"' % replace_tokens(m.group(1), gen)
+    """Заменяем слова в подписях XML-файла внутри base64-вложения.
 
-    def sub_text(m):
-        body = m.group(1)
-        if not body.strip():
+    Для сечений обрабатывается атрибут Name, для диаграмм - только
+    человекочитаемые подписи объектов (DIAGRAM_TEXT_ATTRS). Служебные поля
+    OOXML, имена терминалов, ссылки и стили остаются без изменений.
+    """
+    stripped = text.lstrip("\ufeff \t\r\n")
+    root = re.search(r"<([A-Za-z_][\w:.-]*)", stripped)
+    root = root.group(1) if root else ""
+    if root == "Sections":
+        def allowed(tag, attr):
+            return tag == "Section" and attr == "Name"
+    elif root == "Diagram":
+        def allowed(tag, attr):
+            return (tag, attr) in DIAGRAM_TEXT_ATTRS
+    else:
+        return text
+
+    def fix_attr(m):
+        name, value = m.group(1), m.group(2)
+        if not allowed(current_tag, name):
             return m.group(0)
-        return ">%s<" % replace_tokens(body, gen)
+        return '%s="%s"' % (name, anonymize_text(value, gen))
 
-    text = re.sub(r'="([^"]*)"', sub_attr, text)
-    text = re.sub(r">([^<>]+)<", sub_text, text)
-    return text
+    def fix_tag(m):
+        nonlocal current_tag
+        current_tag = m.group(1)
+        attrs = m.group(2) or ""
+        tail = m.group(3) or ""
+        return "<%s%s%s>" % (current_tag, ATTACH_ATTR_RE.sub(fix_attr, attrs), tail)
+
+    current_tag = ""
+    return ATTACH_TAG_RE.sub(fix_tag, text)
+
+
+def attachment_xml(value):
+    """Список XML-строк из base64-вложения (zip-пакет или одиночный XML)."""
+    try:
+        raw = base64.b64decode(value)
+    except Exception:
+        return []
+    if raw[:2] == b"PK":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as src:
+                return [src.read(name).decode("utf-8", "replace")
+                        for name in src.namelist()
+                        if name.lower().endswith((".xml", ".rels", ".txt"))]
+        except Exception:
+            return []
+    if raw.lstrip(b"\xef\xbb\xbf \t\r\n")[:5] == b"<?xml":
+        return [raw.decode("utf-8", "replace")]
+    return []
 
 
 def anonymize_attachment(value, gen):
@@ -694,7 +876,7 @@ def anonymize_attachment(value, gen):
     except Exception:
         return value
     try:
-        if raw[:2] == b"PK":                      # zip-архив
+        if raw[:2] == b"PK":                      # zip-пакет
             src = zipfile.ZipFile(io.BytesIO(raw))
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
@@ -705,10 +887,11 @@ def anonymize_attachment(value, gen):
                             data.decode("utf-8", "replace"), gen).encode("utf-8")
                     dst.writestr(item, data)
             return base64.b64encode(buf.getvalue()).decode("ascii")
-        if raw.lstrip()[:5] == b"<?xml":          # просто XML
-            return base64.b64encode(
-                clean_text_inside(raw.decode("utf-8", "replace"), gen).encode("utf-8")
-            ).decode("ascii")
+        bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+        body = raw[len(bom):]
+        if body.lstrip()[:5] == b"<?xml":         # просто XML (в том числе с BOM)
+            text = clean_text_inside(body.decode("utf-8", "replace"), gen)
+            return base64.b64encode(bom + text.encode("utf-8")).decode("ascii")
     except Exception:
         return value
     return value
@@ -726,19 +909,55 @@ TEXT_ELEM = re.compile(
 def scan_names(src_path):
     """Первый проход по файлу: собираем словарь имён собственных.
 
-    Идея простая. В модели есть технические слова (Sub, voltage, защита) —
-    они встречаются и с большой, и с маленькой буквы. А названия объектов,
-    фамилии и адреса всегда пишутся с большой буквы. Значит:
-
-        имя собственное = слово, которое встречается с большой буквы,
-                          но ни разу не встретилось с маленькой.
+    В модели есть технические слова (Sub, voltage, защита), которые
+    встречаются и с большой, и с маленькой буквы. Названия объектов,
+    фамилии и адреса обычно пишутся с большой буквы. Поэтому имя
+    собственное - слово, которое с большой буквы встречается чаще, чем
+    с маленькой (длина не менее 3, не техническое обозначение).
 
     Возвращаем множество таких слов в нижнем регистре.
     """
-    lower_words = set()      # все слова в нижнем регистре
-    capital_words = set()    # слова, встреченные с большой буквы
+    # Имена собственные в наименованиях пишутся с большой буквы, а технические
+    # слова - в основном с маленькой. Но встречаются опечатки и в тексте
+    # описаний, поэтому имя - то слово, которое с большой буквы встречается
+    # чаще, чем с маленькой.
+    capital_words = collections.Counter()
+    lower_words = collections.Counter()
     countries = set()        # значения TownDetail.country
     streets = set()          # значения StreetDetail.name
+    attr_tag_re = re.compile(r'<([A-Za-z_][\w:.-]*)\b([^<>]*?)/?>', re.S)
+    attr_re = re.compile(r'([A-Za-z_][\w:.-]*)="([^"]*)"')
+    section_name_re = re.compile(r'\bName="([^"]*)"')
+
+    # Имена собственные в наименованиях бывают составными через «_»
+    # (Яблочная_электрические_сети), поэтому слово режем по буквам.
+    red_word = re.compile(r"[^\W\d_]+", re.UNICODE)
+
+    def add_words(text):
+        for word in red_word.findall(ENTITY_RE.sub(" ", text)):
+            low = word.lower()
+            if word[:1].isupper():
+                capital_words[low] += 1
+            else:
+                lower_words[low] += 1
+
+    def attachment_words(tag, chunk):
+        """Только поля с названиями объектов, без служебных подписей UI."""
+        if tag == "me:ACLineSegment.sections":
+            return section_name_re.findall(chunk)
+        if tag != "me:MonitelDiagram.image":
+            return []
+        values = []
+        for tm in attr_tag_re.finditer(chunk):
+            xtag = tm.group(1)
+            for am in attr_re.finditer(tm.group(2)):
+                xattr, xval = am.group(1), am.group(2)
+                if xattr in ("ElementName", "Text", "name", "text"):
+                    values.append(xval)
+                elif ((xtag == "Node" and xattr == "Value") or
+                      (xtag == "Diagram" and xattr == "Description")):
+                    values.append(xval)
+        return values
 
     with open(src_path, "rb") as src:
         for raw in src:
@@ -746,18 +965,24 @@ def scan_names(src_path):
                 continue
             for match in TEXT_ELEM.finditer(raw.decode("utf-8", "replace")):
                 tag, value = match.group(1), match.group(3).strip()
+                if tag in ATTACH_TAGS:
+                    # двоичные данные base64 не считаем словами: читаем
+                    # только подписи в XML внутри вложения
+                    for chunk in attachment_xml(match.group(3)):
+                        for text in attachment_words(tag, chunk):
+                            add_words(text)
+                    continue
+                if tag not in TEXT_TAGS:
+                    # в остальных тегах лежат числа, GUID, base64 и т.п.
+                    continue
                 if tag == "cim:TownDetail.country" and value:
                     countries.add(value)
                 elif tag == "cim:StreetDetail.name" and value:
                     streets.add(value)
-                for word in WORD_RE.findall(match.group(3)):
-                    low = word.lower()
-                    if word[:1].isupper():
-                        capital_words.add(low)
-                    else:
-                        lower_words.add(low)
+                add_words(match.group(3))
 
-    names = capital_words - lower_words
+    names = {w for w in capital_words if capital_words[w] > lower_words[w]}
+    names |= {w for w in FORCE_NAME_WORDS if capital_words[w]}
     # слишком короткие слова («Я», «A») и технические обозначения не в счёт
     names = {w for w in names if len(w) >= 3 and not is_keep(w)}
     return names, countries, streets
